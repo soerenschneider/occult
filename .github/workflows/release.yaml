@@ -49,7 +49,7 @@ jobs:
       - name: build binaries and checksums
         run: make release VERSION="${TAG}"
 
-      - uses: sigstore/cosign-installer@v3
+      - uses: sigstore/cosign-installer@v4.1.4
 
       - name: sign checksums with cosign
         run: cosign sign-blob --yes --bundle builds/checksum.sha256.cosign.bundle builds/checksum.sha256
