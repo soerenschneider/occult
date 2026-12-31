@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"log/slog"
 	"os"
 	"os/user"
@@ -15,25 +16,56 @@ import (
 	auth "github.com/soerenschneider/occult/v2/internal/vault/auth"
 )
 
+// openTerminal opens the terminal used to prompt for secrets in emergency mode. It's a variable to allow replacing it
+// in tests.
+var openTerminal = func() (internal.Terminal, error) {
+	return internal.OpenTTY()
+}
+
 type dependencies struct {
 	vaultAuth api.AuthMethod
 	vault     internal.Vault
+	terminal  internal.Terminal
 
+	source internal.SecretSource
 	occult *internal.Occult
 }
 
-func buildDeps(conf config.OccultConfig) *dependencies {
+func buildDeps(conf config.OccultConfig, emergency bool) *dependencies {
 	deps := &dependencies{}
-	err := deps.buildVaultAuth(conf)
-	dieOnError(err, "can not vault auth")
+	err := deps.buildSecretSource(conf, emergency)
+	dieOnError(err, "could not build secret source")
 
-	err = deps.buildVaultClient(conf)
-	dieOnError(err, "can not vault client")
-
-	deps.occult, err = internal.NewOccult(deps.vault, conf)
+	deps.occult, err = internal.NewOccult(deps.source, conf)
 	dieOnError(err, "could not build occult")
 
 	return deps
+}
+
+func (d *dependencies) buildSecretSource(conf config.OccultConfig, emergency bool) error {
+	var err error
+	if emergency {
+		// never build the vault client in emergency mode, so vault is not accessed under any circumstances.
+		// The terminal is deliberately never closed: after an abandoned read (e.g. Ctrl-C at a prompt) closing it
+		// blocks on some platforms until the read returns. It's closed by the OS when occult exits.
+		d.terminal, err = openTerminal()
+		if err != nil {
+			return err
+		}
+		d.source, err = internal.NewPromptSecretSource(d.terminal, conf.UnlockRequests)
+		return err
+	}
+
+	if err = d.buildVaultAuth(conf); err != nil {
+		return fmt.Errorf("can not build vault auth: %w", err)
+	}
+
+	if err = d.buildVaultClient(conf); err != nil {
+		return fmt.Errorf("can not build vault client: %w", err)
+	}
+
+	d.source, err = internal.NewVaultSecretSource(d.vault)
+	return err
 }
 
 func dieOnError(err error, msg string) {
