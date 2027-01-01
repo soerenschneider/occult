@@ -14,7 +14,7 @@ BUILD_FLAGS = -trimpath -buildvcs=false
 LDFLAGS = -w -buildid= -X '$(MODULE)/internal.BuildVersion=$(VERSION)' -X '$(MODULE)/internal.CommitHash=$(COMMIT_HASH)'
 
 tests:
-	go test ./... -race -covermode=atomic -coverprofile=coverage.out
+	CGO_ENABLED=1 go test ./... -race -covermode=atomic -coverprofile=coverage.out
 	go tool cover -html=coverage.out -o=coverage.html
 	go tool cover -func=coverage.out -o=coverage.out
 
