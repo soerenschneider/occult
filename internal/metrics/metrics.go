@@ -48,7 +48,17 @@ var (
 		Help: "Success of the post hooks",
 	}
 
-	gauges = []*gauge{lastInvocationSeconds, postHookSuccess, success, unlocked}
+	skipped = &gauge{
+		Name: namespace + "_skipped_bool",
+		Help: "Whether unlocking was skipped by the operator in emergency mode",
+	}
+
+	emergencyMode = &gauge{
+		Name: namespace + "_emergency_mode_bool",
+		Help: "Whether occult ran in emergency mode, prompting for secrets instead of reading them from Vault",
+	}
+
+	gauges = []*gauge{emergencyMode, lastInvocationSeconds, postHookSuccess, skipped, success, unlocked}
 )
 
 func SetSuccess(profile string, ok bool) {
@@ -61,6 +71,14 @@ func SetLastInvocation(profile string, t time.Time) {
 
 func SetUnlocked(profile string, ok bool) {
 	unlocked.set(boolToFloat(ok), label{"profile", profile})
+}
+
+func SetSkipped(profile string, ok bool) {
+	skipped.set(boolToFloat(ok), label{"profile", profile})
+}
+
+func SetEmergencyMode(enabled bool) {
+	emergencyMode.set(boolToFloat(enabled))
 }
 
 func SetPostHookSuccess(profile, hook string, ok bool) {
