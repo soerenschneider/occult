@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.3.0](https://github.com/soerenschneider/occult/compare/v2.2.0...v2.3.0) (2027-01-01)
+
+
+### Features
+
+* add emergency mode to unlock without vault ([3fa4f69](https://github.com/soerenschneider/occult/commit/3fa4f69b8d3e209693ce490858dd022682466596))
+* add emergency mode to unlock without vault ([2f1e78f](https://github.com/soerenschneider/occult/commit/2f1e78fdcbb483b63c9d9dcb715292a116a4423b))
+
+
+### Bug Fixes
+
+* **deps:** bump github.com/go-jose/go-jose/v4 from 4.1.5 to 4.1.6 ([96b777a](https://github.com/soerenschneider/occult/commit/96b777a70e545057fcbd417f5a63460de71466e9))
+* **deps:** bump github.com/go-jose/go-jose/v4 from 4.1.5 to 4.1.6 ([df2f7bc](https://github.com/soerenschneider/occult/commit/df2f7bcb4094effb35d82cdc9d8a242ab892fb17))
+
 ## [2.2.0](https://github.com/soerenschneider/occult/compare/v2.1.0...v2.2.0) (2026-10-02)
 
 
