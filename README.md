@@ -14,6 +14,7 @@ Generic process automation based on reading secrets from Vault and piping them t
 🚦 Supports preconditions to skip unlocking when not needed<br/>
 🪝 Supports running post-hooks<br/>
 🔭 Observability using Prometheus metrics<br/>
+🚨 Emergency mode to unlock without Vault by entering secrets interactively<br/>
 
 ## Use-Cases
 
@@ -58,11 +59,12 @@ Occult reads a YAML config file. If no path is given via `-config`, the first ex
 
 ### Command line flags
 
-| Flag       | Description                                  |
-|------------|----------------------------------------------|
-| `-config`  | Path to the config file (`~` gets expanded)  |
-| `-debug`   | Enable debug logging                         |
-| `-version` | Print the version and exit                   |
+| Flag         | Description                                                                         |
+|--------------|-------------------------------------------------------------------------------------|
+| `-config`    | Path to the config file (`~` gets expanded)                                         |
+| `-debug`     | Enable debug logging                                                                |
+| `-emergency` | Do not access Vault, prompt for each secret instead, see [Emergency mode](#emergency-mode) |
+| `-version`   | Print the version and exit                                                          |
 
 ### Example
 
@@ -159,6 +161,29 @@ A precondition is evaluated before contacting Vault. If it indicates that nothin
 | `command`   | `cmd`: command to run                                                                                        | string | if `cmd`     |         |
 | `exit_code` | `cmd`: exit code signaling that unlocking is *not* necessary. Any other exit code triggers unlocking         | int    | N            | `0`     |
 
+## Emergency mode
+
+If Vault is unavailable, run occult with `-emergency`. It then never contacts Vault, not even to authenticate, and asks the operator for each secret on the terminal instead:
+
+```
+$ occult -emergency
+
+[1/2] Profile "data-disk" → cryptsetup
+Passphrase (empty to skip):
+
+[2/2] Profile "ssh-key" → ssh-add
+Passphrase (empty to skip):
+```
+
+- The regular config file is used. The `vault_auth` block is not validated and may be missing or invalid.
+- Preconditions are still evaluated first, so profiles that do not need unlocking are not prompted for.
+- Enter the **plaintext** secret that is piped to `command`, for `transit` profiles as well. `secret_path`, `accessor_path` and `cipher_text` are ignored.
+- Leave the passphrase **empty to skip** a profile. Skipped profiles do not count as failures.
+- If the unlock command fails, e.g. due to a mistyped passphrase, occult asks whether to retry, up to 3 attempts per profile.
+- Post hooks run as usual after a successful unlock.
+- Secrets are read from the controlling terminal (`/dev/tty`) without echo, so emergency mode requires an interactive terminal; stdin and stderr may be redirected. Occult exits with an error if no terminal is available.
+- Waiting for input has no timeout. Press Ctrl-C to abort, remaining profiles are not processed.
+
 ## Logging
 
 Occult logs to stderr. When stdout is a terminal, logs are printed as human-readable text, otherwise as JSON (one object per line), which is suited for journald or log shippers. Use `-debug` to enable debug logs.
@@ -173,8 +198,10 @@ Metrics are only written if `metrics_path` is set. The file is written atomicall
 | occult_success_bool            | Whether the profile ran successfully, including its post hooks        | Gauge | profile       |
 | occult_unlocked_bool           | Whether the unlock command ran successfully (`0` if it was skipped)   | Gauge | profile       |
 | occult_post_hook_success       | Whether a post hook ran successfully                                  | Gauge | profile, hook |
+| occult_skipped_bool            | Whether the operator skipped the profile in emergency mode            | Gauge | profile       |
+| occult_emergency_mode_bool     | Whether occult ran in emergency mode                                  | Gauge |               |
 
-A profile that is skipped because of its precondition counts as successful, but reports `occult_unlocked_bool 0`. The `hook` label contains the full post hook command.
+A profile that is skipped because of its precondition counts as successful, but reports `occult_unlocked_bool 0`. A profile the operator skipped in emergency mode reports `occult_skipped_bool 1` and no `occult_success_bool` sample. The `hook` label contains the full post hook command.
 
 ## Vault Example Configuration
 

@@ -22,25 +22,32 @@ type ctxKeys int
 
 const keyProfile ctxKeys = iota
 
-// Vault describes all the operations needed to receive the secret data
-type Vault interface {
-	ReadKv2(ctx context.Context, mount, path string) (map[string]any, error)
-	ReadTransitSecret(ctx context.Context, mount, key, ciphertext string) (string, error)
-}
+const (
+	// stepTimeout limits how long evaluating the precondition, running the unlock command and running the post hooks
+	// may take each. Waiting for the operator to enter a secret is deliberately not limited.
+	stepTimeout = time.Minute
+
+	// maxUnlockAttempts is the number of times unlocking is tried if the secret source supports retries.
+	maxUnlockAttempts = 3
+)
 
 type Precondition interface {
 	ShouldPerformUnlock(ctx context.Context) bool
 }
 
 type Occult struct {
-	vault Vault
-	conf  config.OccultConfig
+	source SecretSource
+	conf   config.OccultConfig
 }
 
-func NewOccult(vault Vault, conf config.OccultConfig) (*Occult, error) {
+func NewOccult(source SecretSource, conf config.OccultConfig) (*Occult, error) {
+	if source == nil {
+		return nil, errors.New("empty secret source")
+	}
+
 	o := &Occult{
-		vault: vault,
-		conf:  conf,
+		source: source,
+		conf:   conf,
 	}
 
 	return o, nil
@@ -52,33 +59,48 @@ func (o *Occult) Run(ctx context.Context, conf config.OccultConfig, wg *sync.Wai
 
 	var errs error
 	for _, req := range conf.UnlockRequests {
-		func() {
-			ctx, cancel := context.WithTimeout(context.WithValue(ctx, keyProfile, req.Profile), time.Minute*1)
-			defer cancel()
+		if err := ctx.Err(); err != nil {
+			// do not prompt for or unlock any further profiles when shutting down
+			return multierr.Append(errs, err)
+		}
 
-			metrics.SetLastInvocation(req.Profile, time.Now())
-			metrics.SetUnlocked(req.Profile, false)
-			if err := o.performUnlockRequest(ctx, req); err != nil {
-				metrics.SetSuccess(req.Profile, false)
-				errs = multierr.Append(errs, err)
-			} else {
-				metrics.SetSuccess(req.Profile, true)
-			}
-		}()
+		if err := o.processRequest(ctx, req); err != nil {
+			errs = multierr.Append(errs, err)
+		}
 	}
 
 	return errs
 }
 
+func (o *Occult) processRequest(ctx context.Context, req config.UnlockConfig) error {
+	ctx = context.WithValue(ctx, keyProfile, req.Profile)
+
+	metrics.SetLastInvocation(req.Profile, time.Now())
+	metrics.SetUnlocked(req.Profile, false)
+	metrics.SetSkipped(req.Profile, false)
+
+	err := o.performUnlockRequest(ctx, req)
+	switch {
+	case errors.Is(err, ErrSkipped):
+		slog.Info("Skipped by operator", "profile", req.Profile)
+		metrics.SetSkipped(req.Profile, true)
+		return nil
+	case err != nil:
+		metrics.SetSuccess(req.Profile, false)
+		return err
+	default:
+		metrics.SetSuccess(req.Profile, true)
+		return nil
+	}
+}
+
 func (o *Occult) performUnlockRequest(ctx context.Context, req config.UnlockConfig) error {
 	if req.Precondition != nil {
-		precondition, err := buildPreconditionImpl(req.Precondition)
+		shouldUnlock, err := evaluatePrecondition(ctx, req)
 		if err != nil {
-			return fmt.Errorf("could not build precondition for profile %s: %w", req.Profile, err)
+			return err
 		}
-
-		slog.Info("Evaluating precondition", "profile", req.Profile)
-		if !precondition.ShouldPerformUnlock(ctx) {
+		if !shouldUnlock {
 			slog.Info("Precondition indicates no unlocking necessary", "profile", req.Profile)
 			return nil
 		}
@@ -88,6 +110,19 @@ func (o *Occult) performUnlockRequest(ctx context.Context, req config.UnlockConf
 		return fmt.Errorf("could not run profile %q: %w", req.Profile, err)
 	}
 	return nil
+}
+
+func evaluatePrecondition(ctx context.Context, req config.UnlockConfig) (bool, error) {
+	precondition, err := buildPreconditionImpl(req.Precondition)
+	if err != nil {
+		return false, fmt.Errorf("could not build precondition for profile %s: %w", req.Profile, err)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, stepTimeout)
+	defer cancel()
+
+	slog.Info("Evaluating precondition", "profile", req.Profile)
+	return precondition.ShouldPerformUnlock(ctx), nil
 }
 
 func buildPreconditionImpl(conf *config.PreconditionConfigContainer) (Precondition, error) {
@@ -104,17 +139,15 @@ func buildPreconditionImpl(conf *config.PreconditionConfigContainer) (Preconditi
 }
 
 func (o *Occult) unlock(ctx context.Context, conf config.UnlockConfig) error {
-	payload, err := o.readSecret(ctx, conf)
-	if err != nil {
-		return err
-	}
-
-	if err := runUnlockCommand(ctx, conf.Command, payload); err != nil {
+	if err := o.unlockWithRetries(ctx, conf); err != nil {
 		return err
 	}
 	metrics.SetUnlocked(conf.Profile, true)
 
 	if len(conf.PostHooks) > 0 {
+		ctx, cancel := context.WithTimeout(ctx, stepTimeout)
+		defer cancel()
+
 		slog.Info("Running post hooks", "profile", conf.Profile, "count", len(conf.PostHooks))
 		return runPosthooks(ctx, conf.PostHooks, conf.PostHooksStopOnError)
 	}
@@ -122,42 +155,54 @@ func (o *Occult) unlock(ctx context.Context, conf config.UnlockConfig) error {
 	return nil
 }
 
-func (o *Occult) readSecret(ctx context.Context, conf config.UnlockConfig) (string, error) {
-	switch conf.SecretType {
-	case config.Kv2SecretType:
-		secret, err := o.vault.ReadKv2(ctx, conf.Kv2Mount, conf.SecretPath)
+// unlockWithRetries gets the secret and pipes it to the unlock command. If the command fails and the secret source
+// supports it, the operator is asked whether to retry with a new secret.
+func (o *Occult) unlockWithRetries(ctx context.Context, conf config.UnlockConfig) error {
+	retrier, canRetry := o.source.(RetryPrompter)
+
+	for attempt := 1; ; attempt++ {
+		payload, err := o.source.GetSecret(ctx, conf)
 		if err != nil {
-			return "", err
+			return err
 		}
 
-		payload, ok := secret[conf.Accessor]
-		if !ok {
-			return "", fmt.Errorf("%q not found in secret data", conf.Accessor)
+		err = runUnlockCommand(ctx, conf.Command, payload)
+		clear(payload)
+		if err == nil {
+			return nil
 		}
 
-		payloadStr, ok := payload.(string)
-		if !ok {
-			return "", errors.New("can not convert secret to string")
+		if !canRetry || attempt >= maxUnlockAttempts || ctx.Err() != nil {
+			return err
 		}
-		return payloadStr, nil
-	case config.TransitSecretType:
-		return o.vault.ReadTransitSecret(ctx, conf.TransitMount, conf.TransitKey, conf.CipherTextData)
+
+		retry, promptErr := retrier.ConfirmRetry(ctx, conf, err)
+		if promptErr != nil {
+			return multierr.Append(err, promptErr)
+		}
+		if !retry {
+			return err
+		}
 	}
-
-	return "", errors.New("unknown implementation")
 }
 
-func runUnlockCommand(ctx context.Context, c string, payload string) error {
+func runUnlockCommand(ctx context.Context, c string, payload []byte) error {
+	ctx, cancel := context.WithTimeout(ctx, stepTimeout)
+	defer cancel()
+
 	cmdWithArgs := strings.Split(c, " ")
 	slog.Info("Running command", "command", cmdWithArgs[0])
 
 	cmd := exec.CommandContext(ctx, cmdWithArgs[0], cmdWithArgs[1:]...) // #nosec: G204
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	cmd.Stdin = strings.NewReader(payload)
+	cmd.Stdin = bytes.NewReader(payload)
 
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("%s: %w", stderr.String(), err)
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return fmt.Errorf("%s: %w", msg, err)
+		}
+		return err
 	}
 
 	return nil

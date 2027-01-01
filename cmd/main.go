@@ -28,6 +28,7 @@ var (
 	configFile   string
 	printVersion bool
 	debug        bool
+	emergency    bool
 )
 
 func main() {
@@ -47,10 +48,16 @@ func main() {
 	conf, err := config.Read(configFilePath)
 	dieOnError(err, "could not read config")
 
-	err = config.Validate(conf)
+	if emergency {
+		slog.Warn("Running in emergency mode: not accessing Vault, prompting for each secret instead")
+		err = config.ValidateEmergency(conf)
+	} else {
+		err = config.Validate(conf)
+	}
 	dieOnError(err, "invalid config")
+	metrics.SetEmergencyMode(emergency)
 
-	deps := buildDeps(*conf)
+	deps := buildDeps(*conf, emergency)
 
 	err = run(deps, *conf)
 	if len(conf.MetricsPath) > 0 {
@@ -97,6 +104,7 @@ func parseFlags() {
 	flag.StringVar(&configFile, "config", "", fmt.Sprintf("Path to the config file (default %v)", defaultConfigFileLocations))
 	flag.BoolVar(&printVersion, "version", false, "Print printVersion and exit")
 	flag.BoolVar(&debug, "debug", false, "Print debug information")
+	flag.BoolVar(&emergency, "emergency", false, "Do not access Vault, prompt for each secret interactively instead")
 	flag.Parse()
 }
 
