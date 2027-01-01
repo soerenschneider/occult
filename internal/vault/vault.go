@@ -96,7 +96,7 @@ func (v *Client) ReadTransitSecret(ctx context.Context, mount, key, ciphertext s
 		"ciphertext": ciphertext,
 	}
 
-	path, err := url.JoinPath(mount, "decrypt", key)
+	path, err := url.JoinPath(mount, "decrypt", url.PathEscape(key))
 	if err != nil {
 		return "", err
 	}
